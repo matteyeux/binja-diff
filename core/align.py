@@ -17,12 +17,13 @@ from __future__ import annotations
 
 import difflib
 import hashlib
+import itertools
 import json
 import re
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import TYPE_CHECKING, NamedTuple
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 
 import networkx
 
@@ -527,9 +528,13 @@ def shape_signature(line) -> str | None:
     through a whole loop, which would otherwise paint every line as changed.
     Returns ``None`` for lines that carry no token information, so plain strings
     simply skip this tier.
+
+    Read off :func:`instruction_tokens` like every other tier: with the raw
+    tokens, a comment or the address column beside a renumbered register was
+    part of the shape, and the line came out rewritten.
     """
 
-    tokens = _tokens_of(line)
+    tokens = instruction_tokens(line)
     if not tokens:
         return None
 
@@ -863,33 +868,56 @@ def _greedy_text_match(
     remaining_left: list[int],
     remaining_right: list[int],
 ) -> dict[int, int]:
-    """Pair leftover blocks by normalized instruction-text similarity, best first."""
+    """Pair leftover blocks by normalized instruction-text similarity, best first.
 
+    Equal scores go to the blocks sitting at the same depth into their function:
+    repeated blocks (epilogues, error exits) all score 1.0 against each other,
+    and taking them in address order paired the last with the last.
+    """
+
+    left_depth = _depths(left_text)
+    right_depth = _depths(right_text)
     scored = []
-    for left_addr in remaining_left:
-        left_lines = left_text[left_addr]
-        for right_addr in remaining_right:
-            right_lines = right_text[right_addr]
-            matcher = difflib.SequenceMatcher(None, left_lines, right_lines, autojunk=False)
-            # quick_ratio only bounds the real ratio from above, which is enough
-            # to reject but not to rank; ranking is exactly what this does.
-            if matcher.quick_ratio() <= _TEXT_MATCH_FLOOR:
-                continue
-            ratio = matcher.ratio()
+    # The matcher indexes its second sequence once and can then compare any
+    # number of first ones against it, which is where most of the time went.
+    matcher = difflib.SequenceMatcher(None, autojunk=False)
+    for right_addr in remaining_right:
+        right_lines = right_text[right_addr]
+        matcher.set_seq2(right_lines)
+        for left_addr in remaining_left:
+            left_lines = left_text[left_addr]
+            if left_lines == right_lines:
+                ratio = 1.0
+            else:
+                matcher.set_seq1(left_lines)
+                # Upper bounds on the ratio, cheapest first: enough to reject
+                # but not to rank, and ranking is exactly what this does.
+                if (
+                    matcher.real_quick_ratio() <= _TEXT_MATCH_FLOOR
+                    or matcher.quick_ratio() <= _TEXT_MATCH_FLOOR
+                ):
+                    continue
+                ratio = matcher.ratio()
             if ratio > _TEXT_MATCH_FLOOR:
-                scored.append((ratio, left_addr, right_addr))
+                distance = abs(left_depth[left_addr] - right_depth[right_addr])
+                scored.append((-ratio, distance, left_addr, right_addr))
 
-    scored.sort(reverse=True)
-    used_left: set[int] = set()
+    scored.sort()
     used_right: set[int] = set()
     matched: dict[int, int] = {}
-    for _ratio, left_addr, right_addr in scored:
-        if left_addr in used_left or right_addr in used_right:
+    for _ratio, _distance, left_addr, right_addr in scored:
+        if left_addr in matched or right_addr in used_right:
             continue
         matched[left_addr] = right_addr
-        used_left.add(left_addr)
         used_right.add(right_addr)
     return matched
+
+
+def _depths(blocks: Iterable[int]) -> dict[int, float]:
+    """How far into its function each block sits, from 0 to 1, in address order."""
+
+    order = sorted(blocks)
+    return {addr: index / max(len(order) - 1, 1) for index, addr in enumerate(order)}
 
 
 def _grade_blocks(left_block, right_block) -> FunctionStatus:
@@ -959,6 +987,47 @@ def format_block_summary(counts: dict[str, int]) -> str:
 # --------------------------------------------------------------------------
 
 
+def _mnemonic(line) -> str | None:
+    """What the instruction is, or ``None`` for a line without tokens."""
+
+    for token in instruction_tokens(line) or ():
+        if token.type == InstructionTextTokenType.InstructionToken:
+            return token.text.strip().lower()
+    return None
+
+
+def _pair_run(
+    left: Sequence[int],
+    right: Sequence[int],
+    left_lines: Sequence[object],
+    right_lines: Sequence[object],
+    keys: Sequence[Callable[[object], str | None]] = (shape_signature, _mnemonic),
+) -> list[tuple[int | None, int | None]]:
+    """Pair two runs of lines whose text shares nothing, by what they do.
+
+    Pairing them by position alone shifts everything below an inserted
+    instruction onto the wrong counterpart, so one added line in a run whose
+    registers were renumbered made the whole run read as rewritten. Lines that
+    do the same thing are paired first, then lines with the same mnemonic, and
+    position only decides what is left between those.
+    """
+
+    if left and right and keys:
+        extract, *coarser = keys
+        # A line the key says nothing about must not equal another such line.
+        left_keys = [extract(left_lines[i]) or ("left", i) for i in left]
+        right_keys = [extract(right_lines[j]) or ("right", j) for j in right]
+        matcher = difflib.SequenceMatcher(None, left_keys, right_keys, autojunk=False)
+        pairs: list[tuple[int | None, int | None]] = []
+        for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+            if tag == "equal":
+                pairs.extend(zip(left[i1:i2], right[j1:j2], strict=True))
+            else:
+                pairs.extend(_pair_run(left[i1:i2], right[j1:j2], left_lines, right_lines, coarser))
+        return pairs
+    return list(itertools.zip_longest(left, right))
+
+
 def align_lines(
     left_lines: Sequence[object],
     right_lines: Sequence[object],
@@ -1010,17 +1079,12 @@ def align_lines(
     pairs: list[tuple[int | None, int | None]] = []
     matcher = difflib.SequenceMatcher(None, left_keys, right_keys, autojunk=False)
     for tag, i1, i2, j1, j2 in matcher.get_opcodes():
-        if tag in ("equal", "replace"):
+        if tag == "equal":
             # Equal under the aggressive key still allows literals to differ,
             # which is exactly the case that used to render as unchanged.
-            for offset in range(max(i2 - i1, j2 - j1)):
-                left = left_code[i1 + offset] if i1 + offset < i2 else None
-                right = right_code[j1 + offset] if j1 + offset < j2 else None
-                pairs.append((left, right))
-        elif tag == "delete":
-            pairs.extend((left_code[i], None) for i in range(i1, i2))
-        elif tag == "insert":
-            pairs.extend((None, right_code[j]) for j in range(j1, j2))
+            pairs.extend(zip(left_code[i1:i2], right_code[j1:j2], strict=True))
+        else:
+            pairs.extend(_pair_run(left_code[i1:i2], right_code[j1:j2], left_lines, right_lines))
 
     rows: list[AlignedRow] = []
     next_left = next_right = 0

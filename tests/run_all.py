@@ -13,6 +13,7 @@ from pathlib import Path
 #: Stubbed modules, runnable anywhere.
 TESTS = (
     "test_backend.py",
+    "test_anchors.py",
     "test_align.py",
     "test_engine.py",
     "test_persist.py",

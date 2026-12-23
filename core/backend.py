@@ -20,9 +20,11 @@ from __future__ import annotations
 #: which shadows the builtin for the rest of that class body — including the
 #: return annotation sitting next to it.
 import builtins
+import hashlib
 import weakref
 from collections import defaultdict
 import zlib
+from dataclasses import dataclass
 from functools import cached_property
 from typing import TYPE_CHECKING
 from collections.abc import Iterator
@@ -138,6 +140,77 @@ def _data_type_for(length: int, is_ascii: bool) -> DataType:
         8: DataType.QUAD_WORD,
         16: DataType.OCTO_WORD,
     }.get(length, DataType.UNKNOWN)
+
+
+#: Tokens whose text is where something sits rather than what the code does.
+_LOCATION_TOKENS = frozenset(
+    {
+        InstructionTextTokenType.PossibleAddressToken,
+        InstructionTextTokenType.CodeRelativeAddressToken,
+        InstructionTextTokenType.CodeSymbolToken,
+        InstructionTextTokenType.DataSymbolToken,
+        InstructionTextTokenType.ExternalSymbolToken,
+        InstructionTextTokenType.ImportToken,
+    }
+)
+
+#: Instructions whose immediate is half of an address, whatever its token type.
+_PAGE_MNEMONICS = frozenset({"adr", "adrp", "auipc"})
+
+
+class BlockShape:
+    """One block's code with every location masked, plus what it refers to.
+
+    Two builds of one function differ in every branch displacement and page
+    offset, so their bytes never hash alike. This does: registers, mnemonics and
+    genuine constants are kept, addresses become a placeholder, and what those
+    addresses *meant* is kept beside the text as strings and call targets.
+    """
+
+    __slots__ = ("count", "outline", "strings", "targets", "text")
+
+    def __init__(self) -> None:
+        self.count = 0
+        self.text: list[str] = []
+        #: The same text with every constant masked as well: a structure that grew
+        #: a field shifts offsets in functions nobody edited.
+        self.outline: list[str] = []
+        self.strings: list[str] = []
+        #: Values of the masked tokens, in code order.
+        self.targets: list[int] = []
+
+    def add(self, instruction: InstructionBackendBinja, tokens) -> None:
+        self.count += 1
+        references = instruction.references.get(ReferenceType.DATA, ())
+        self.strings.extend(ref.value for ref in references if isinstance(ref.value, str))
+        # An immediate on an instruction that refers to data is the low half of
+        # an address (`add x0, x0, #0x940` after an adrp), typed as an integer.
+        locates = bool(references) or instruction.mnemonic in _PAGE_MNEMONICS
+        for token in tokens:
+            if token.type in _LOCATION_TOKENS:
+                self.targets.append(token.value)
+                self.text.append("?")
+                self.outline.append("?")
+            elif token.type == InstructionTextTokenType.IntegerToken:
+                self.text.append("?" if locates else token.text)
+                self.outline.append("?")
+            else:
+                self.text.append(token.text)
+                self.outline.append(token.text)
+        self.text.append("\n")
+        self.outline.append("\n")
+
+
+@dataclass(frozen=True)
+class FunctionShape:
+    """A function's :class:`BlockShape` values folded together, in address order."""
+
+    count: int
+    digest: bytes
+    strings: tuple[str, ...]
+    targets: tuple[int, ...]
+    #: Digest of the code with its constants masked too.
+    outline: bytes = b""
 
 
 class OperandBackendBinja(AbstractOperandBackend):
@@ -265,9 +338,20 @@ class BasicBlockBackendBinja(AbstractBasicBlockBackend):
     @property
     def instructions(self) -> Iterator[InstructionBackendBinja]:
         addr = self._block.start
+        program = self._program()
+        # QBinDiff walks a block more than once; the first walk is enough.
+        shape = None
+        if program is not None and not program.has_shape(self._func.start, addr):
+            shape = BlockShape()
         for tokens, length in self._block:
-            yield InstructionBackendBinja(self._program, self._func, addr, tokens, length)
+            instruction = InstructionBackendBinja(self._program, self._func, addr, tokens, length)
+            if shape is not None:
+                shape.add(instruction, tokens)
+            yield instruction
             addr += length
+        # Only a walk that reached the end describes the block.
+        if program is not None and shape is not None:
+            program.record_shape(self._func.start, self._block.start, shape)
 
     @property
     def bytes(self) -> builtins.bytes:
@@ -354,6 +438,51 @@ class ProgramBackendBinja(AbstractProgramBackend):
         self._callgraph = networkx.DiGraph()
         self._fun_names: dict[str, Addr] = {}
         self._instruction_info: dict[int, object] = {}
+        #: function start -> block start -> (count, digest, strings, targets, outline)
+        self._block_shapes: dict[int, dict[int, tuple]] = {}
+
+    def has_shape(self, func_addr: int, block_addr: int) -> bool:
+        return block_addr in self._block_shapes.get(func_addr, ())
+
+    def record_shape(self, func_addr: int, block_addr: int, shape: BlockShape) -> None:
+        """Keep one walked block, reduced to a digest and what it refers to."""
+
+        def digest(parts: list[str]) -> bytes:
+            return hashlib.sha256("".join(parts).encode("utf-8", "surrogatepass")).digest()
+
+        self._block_shapes.setdefault(func_addr, {})[block_addr] = (
+            shape.count,
+            digest(shape.text),
+            tuple(shape.strings),
+            tuple(shape.targets),
+            digest(shape.outline),
+        )
+
+    def function_shape(self, func: BNFunction) -> FunctionShape | None:
+        """The shape of a whole function, or ``None`` when it has no code.
+
+        Feature extraction walks every instruction already and leaves the blocks
+        recorded, so this normally only folds them. A block nobody walked is
+        walked here.
+        """
+
+        blocks = sorted(func.basic_blocks, key=lambda block: block.start)
+        if not blocks:
+            return None
+        recorded = self._block_shapes.get(func.start, {})
+        for block in blocks:
+            if block.start not in recorded:
+                for _ in BasicBlockBackendBinja(weakref.ref(self), func, block).instructions:
+                    pass
+        recorded = self._block_shapes[func.start]
+        parts = [recorded[block.start] for block in blocks]
+        return FunctionShape(
+            count=sum(part[0] for part in parts),
+            digest=hashlib.sha256(b"".join(part[1] for part in parts)).digest(),
+            strings=tuple(text for part in parts for text in part[2]),
+            targets=tuple(target for part in parts for target in part[3]),
+            outline=hashlib.sha256(b"".join(part[4] for part in parts)).digest(),
+        )
 
     def instruction_info(self, addr: int):
         """Cached ``InstructionInfo`` lookup.

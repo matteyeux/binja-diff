@@ -1268,6 +1268,80 @@ def test_repeated_edit_pattern():
     )
 
 
+def test_insertion_inside_a_renumbered_run():
+    """One added instruction must not shift every line below it.
+
+    Where registers were renumbered no line matches by text, and pairing such a
+    run by position put each instruction beside its neighbour's counterpart.
+    """
+
+    print("an insertion in a renumbered run stays one added line")
+    T = _bootstrap.stubs().InstructionTextTokenType
+    Token = _bootstrap.stubs().Token
+    TextLine = _bootstrap.stubs().TextLine
+
+    def typed(text: str, comment: str = ""):
+        mnemonic, operands = text.split(" ", 1)
+        tokens = [Token(T.InstructionToken, mnemonic), Token(T.TextToken, " ")]
+        for index, name in enumerate(operands.split(", ")):
+            if index:
+                tokens.append(Token(T.OperandSeparatorToken, ", "))
+            tokens.append(Token(T.RegisterToken, name))
+        if comment:
+            tokens.append(Token(T.CommentToken, comment))
+        return TextLine(text + comment, tokens)
+
+    left = [typed(t) for t in ("ldr x1, x9", "add x2, x1", "str x2, x9", "cbz x2, x9")]
+    right = [
+        typed(t) for t in ("ldr x3, x8", "eor x5, x5", "add x4, x3", "str x4, x8", "cbz x4, x8")
+    ]
+    rows = align.align_lines(left, right)
+    statuses = [row.status.value for row in rows]
+    check(
+        "four renumbered, one added",
+        statuses == ["minor", "added", "minor", "minor", "minor"],
+        f"{statuses}",
+    )
+    check("no line lost", [r.right for r in rows] == right)
+
+    # Same operand kinds or not, a differing mnemonic is never paired away.
+    rows = align.align_lines([typed("sub x1, x2")], [typed("add x1, x2")])
+    check("a changed operation stays CHANGED", rows[0].status is align.LineStatus.CHANGED)
+
+    # The shape is read without the comment, as every other tier is.
+    rows = align.align_lines([typed("add x2, x1")], [typed("add x4, x3", " // checked")])
+    check(
+        "a comment beside a renumbered register is not a change",
+        rows[0].status is align.LineStatus.MINOR,
+        f"{rows[0].status}",
+    )
+
+
+def test_repeated_blocks_pair_in_place():
+    print("repeated blocks pair with the one at the same depth")
+    exit_block = ["mov eax, 0x0", "ret"]
+    left = func_with_blocks("f", {0x10: exit_block, 0x20: ["call a", "nop"], 0x30: exit_block})
+    right = func_with_blocks(
+        "g",
+        {
+            0x110: exit_block,
+            0x120: ["call a", "nop"],
+            0x130: ["xor ecx, ecx", "push rbp", "cpuid"],
+            0x140: exit_block,
+        },
+    )
+    pairs = align.align_blocks(left, right).left_to_right
+    check("first with first", pairs.get(0x10) == 0x110, f"{pairs}")
+    check("last with last", pairs.get(0x30) == 0x140, f"{pairs}")
+
+    left = func_with_blocks("f", {0x10: exit_block, 0x20: ["call a", "nop"], 0x30: ["leave"]})
+    right = func_with_blocks(
+        "g", {0x110: exit_block, 0x120: ["call a", "nop"], 0x130: ["leave"], 0x140: exit_block}
+    )
+    pairs = align.align_blocks(left, right).left_to_right
+    check("an extra copy at the end takes nothing", pairs.get(0x10) == 0x110, f"{pairs}")
+
+
 def main() -> int:
     return _bootstrap.run(
         [
@@ -1289,6 +1363,8 @@ def main() -> int:
             test_shape_signature,
             test_side_statuses,
             test_markers,
+            test_insertion_inside_a_renumbered_run,
+            test_repeated_blocks_pair_in_place,
             test_block_alignment_cases,
             test_block_summary,
             test_disjoint_functions,

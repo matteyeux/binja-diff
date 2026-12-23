@@ -233,8 +233,34 @@ def match_named_functions(
             for key, left_addr in left_code.items()
             if key in right_code
         )
-    used_left = {pair[0] for pair in exact}
-    used_right = {pair[1] for pair in exact}
+    left_names, right_names = _anchor_names(primary), _anchor_names(secondary)
+
+    def names_agree(left_addr: int, right_addr: int) -> bool:
+        """Whether no symbol says one of the two belongs with something else."""
+
+        left_name, right_name = primary[left_addr].name, secondary[right_addr].name
+        return left_name == right_name or not (left_name in right_names or right_name in left_names)
+
+    def checkpoint() -> None:
+        if is_cancelled():
+            raise DiffCancelled
+
+    finder = _anchor_finder(primary, secondary, names_agree, checkpoint)
+    finder.add(
+        [(addr, addr) for addr in same_addrs]
+        + [(addr, right_code[key]) for key, addr in left_code.items() if key in right_code]
+    )
+    same_code = finder.unique_code()
+    if exact_pairs is not None:
+        exact_pairs.update(same_code)
+    checkpoint()
+
+    def indexes(pairs: Iterable[tuple[int, int]]) -> list[tuple[int, int]]:
+        return [(primary_mapping[left], secondary_mapping[right]) for left, right in pairs]
+
+    pin(indexes(same_code))
+    used_left = {primary_mapping[addr] for addr in finder.pairs}
+    used_right = {secondary_mapping[addr] for addr in finder.pairs.values()}
 
     @lru_cache(maxsize=512)
     def lines(bv_side: int, addr: int):
@@ -257,11 +283,10 @@ def match_named_functions(
         )
 
     named = []
-    secondary_names = _anchor_names(secondary)
-    for index, (name, left_addr) in enumerate(_anchor_names(primary).items()):
+    for index, (name, left_addr) in enumerate(left_names.items()):
         if index % _ANCHOR_CHECK_EVERY == 0 and is_cancelled():
             raise DiffCancelled
-        right_addr = secondary_names.get(name)
+        right_addr = right_names.get(name)
         if right_addr is None:
             continue
         row, col = primary_mapping[left_addr], secondary_mapping[right_addr]
@@ -289,18 +314,68 @@ def match_named_functions(
                 and difflib.SequenceMatcher(None, left_quick, right_quick, autojunk=False).ratio()
                 >= 0.8
             ):
-                named.append((row, col))
+                named.append((left_addr, right_addr))
                 continue
         left_lines, right_lines = lines(0, left_addr), lines(1, right_addr)
         if not left_lines or not right_lines:
             continue
         if align.text_similarity(align.align_lines(left_lines, right_lines)) < 0.35:
             continue
-        named.append((row, col))
-    pin(named)
+        named.append((left_addr, right_addr))
+    pin(indexes(finder.add(named)))
+    checkpoint()
+
+    # Weaker evidence, strongest first; each tier builds on the pairs before it.
+    by_strings = finder.unique_strings()
+    beside = finder.neighbours()
+    called = finder.callees()
+    by_outline = finder.unique_outline()
+    in_gaps = finder.gaps(lambda addr: quick_lines(0, addr), lambda addr: quick_lines(1, addr))
+    pin(indexes([*by_strings, *by_outline, *beside, *called, *in_gaps]))
     log_info(
-        f"Anchored {len(exact)} unique exact-code and {len(named)} verified-name pairs",
+        f"Anchored {len(finder.pairs)} of {min(len(primary), len(secondary))} functions: "
+        f"{len(exact)} by identical bytes, {len(same_code)} by relocated code, "
+        f"{len(named)} by name, {len(by_strings)} by strings, "
+        f"{len(by_outline)} by code without constants, "
+        f"{len(beside)} by position, {len(called)} by caller, "
+        f"{len(in_gaps)} by similar code in place",
         "QBinDiff",
+    )
+
+
+def _anchor_finder(
+    primary: QBProgram,
+    secondary: QBProgram,
+    allowed: Callable[[int, int], bool],
+    checkpoint: Callable[[], None],
+):
+    """An :class:`anchors.AnchorFinder` over the functions of two programs."""
+
+    from .anchors import AnchorFinder
+
+    def describe(program: QBProgram):
+        backend: Any = program._backend
+        shapes, imports = {}, {}
+        for index, (addr, func) in enumerate(program.items()):
+            if index % _ANCHOR_CHECK_EVERY == 0:
+                checkpoint()
+            if func.is_import():
+                imports[addr] = func.name
+                continue
+            shape = backend.function_shape(func._backend.bn_function)
+            if shape is not None:
+                shapes[addr] = shape
+        return shapes, imports
+
+    left_shapes, left_imports = describe(primary)
+    right_shapes, right_imports = describe(secondary)
+    return AnchorFinder(
+        left_shapes,
+        right_shapes,
+        primary_imports=left_imports,
+        secondary_imports=right_imports,
+        allowed=allowed,
+        checkpoint=checkpoint,
     )
 
 
